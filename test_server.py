@@ -183,6 +183,11 @@ class T(unittest.TestCase):
         self.assertEqual(self.ids(s.conversation(person="prof@example.com")), want)
         self.assertEqual(self.ids(s.conversation(message_id="INBOX|3")), want)
         self.assertEqual(self.ids(s.conversation(message_id="Sent Messages|7")), want)
+        # a reply that carries the thread only in In-Reply-To is still found
+        late = mail(ME, PROF, "Re: 늦은 답", 19, "네", ref="<m8@x>")
+        BOX["Sent Messages"][30] = late.replace(b"References: <m8@x>\n", b"")
+        self.assertNotIn(b"References", BOX["Sent Messages"][30])
+        self.assertIn("Sent Messages|30", self.ids(s.conversation(message_id="INBOX|3", limit=20)))
 
     def test_awaiting_reply(self):
         self.assertEqual(self.ids(s.awaiting_reply()), ["Sent Messages|8"])

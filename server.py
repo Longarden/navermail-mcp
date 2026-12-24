@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Naver Mail MCP server. Standard library only. It sends only what was previewed first, and never deletes for good."""
-import base64, email, email.policy, email.utils, gzip, hashlib, html, imaplib, json, mimetypes, os, re, smtplib, ssl, subprocess
+import base64, email, email.policy, email.utils, gzip, hashlib, socket, html, imaplib, json, mimetypes, os, re, smtplib, ssl, subprocess
 import sys, time
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -14,6 +14,7 @@ DRAFT_BYTES = 18_000_000  # base64 adds a third; keeps a draft under a 25 MB mai
 SCAN = 1000               # most messages per folder that awaiting_reply looks at
 CACHE = "MCP캐시"           # folder holding the body-search cache, one mail
 SNIPPET = 2000            # characters of each body kept in the cache
+FORMAT = 2                # cache layout; a cache in another layout is rebuilt
 BUDGET = 50               # seconds a search may spend adding mail to the cache
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 imaplib._MAXLINE = max(imaplib._MAXLINE, 10_000_000)
@@ -339,14 +340,31 @@ def entry(msg):
     except Exception:  # a cut-off or broken message still keeps its headers
         names, text = [], ""
     return [int(when(msg).timestamp()), hdr(msg, "From"), hdr(msg, "To") + " " + hdr(msg, "Cc"), hdr(msg, "Subject"),
-            text, names]
+            text, names, " ".join(msgids(hdr(msg, "Message-ID"))),
+            " ".join(msgids(hdr(msg, "References") + " " + hdr(msg, "In-Reply-To")))]
 
 
 def refresh(c, budget=BUDGET):
     """Bring the cache up to date, newest mail first; returns (index, messages not yet cached)."""
+    global _conn
     box, start = cache_box(c), time.time()
     idx, old = load_cache(c, box)
     changed, left = False, 0
+    if idx.get("_format") != FORMAT:
+        idx, changed = {"_format": FORMAT}, True
+    try:
+        changed, left = fill(c, idx, start, budget, changed)
+    except (socket.timeout, OSError, imaplib.IMAP4.abort):
+        # Naver sometimes stops answering mid-way: keep what was fetched and log in again to save it
+        _conn, changed, left = None, True, max(left, 1)
+        c = conn()
+    if changed:
+        save_cache(c, box, idx, old)
+    return idx, left
+
+
+def fill(c, idx, start, budget, changed):
+    left = 0
     for f in pick(c):
         v = re.search(rb"UIDVALIDITY (\d+)", ok(c.status(quote(f["raw"]), "(UIDVALIDITY)"), "Status")[0])
         v = v.group(1).decode() if v else "0"
@@ -360,23 +378,40 @@ def refresh(c, budget=BUDGET):
             del ent["m"][k]
             changed = True
         todo = sorted((u for u in now if str(u) not in ent["m"]), reverse=True)
-        for i in range(0, len(todo), 50):
+        for i in range(0, len(todo), 25):
             if time.time() - start > budget:
                 left += len(todo) - i
                 break
-            for part in ok(c.uid("FETCH", ",".join(map(str, todo[i:i + 50])), "(UID BODY.PEEK[]<0.64000>)"), "Fetch"):
+            for part in ok(c.uid("FETCH", ",".join(map(str, todo[i:i + 25])), "(UID BODY.PEEK[]<0.64000>)"), "Fetch"):
                 m = isinstance(part, tuple) and re.search(rb"UID (\d+)", part[0])
                 if m:
                     ent["m"][m.group(1).decode()] = entry(parse(part[1]))
                     changed = True
-    if changed:
-        save_cache(c, box, idx, old)
-    return idx, left
+    return changed, left
+
+
+def thread_of(idx, ids):
+    """Every cached message sharing a Message-ID with the given ones, directly or through References.
+    Naver answers HEADER searches on References and In-Reply-To with nothing, so this uses the cache."""
+    want, found = set(ids), set()
+    for _ in range(3):  # follow the chain a few steps: replies of replies
+        before = len(want)
+        for folder, ent in idx.items():
+            if folder.startswith("_"):
+                continue
+            for k, e in ent["m"].items():
+                mine, refs = set(e[6].split()), set(e[7].split())
+                if mine & want or refs & want:
+                    found.add((e[0], "%s|%s" % (folder, k)))
+                    want |= mine | refs
+        if len(want) == before:
+            break
+    return found
 
 
 def grep(idx, folder, words):
     out = set()
-    for k, (_, frm, to, subject, text, names) in idx.get(folder, {}).get("m", {}).items():
+    for k, (_, frm, to, subject, text, names, *_) in idx.get(folder, {}).get("m", {}).items():
         hay = " ".join((frm, to, subject, text, " ".join(names))).lower()
         if all(w in hay for w in words):
             out.add(int(k))
@@ -543,16 +578,8 @@ def conversation(person="", message_id="", since="", limit=10, max_chars=3000):
     else:
         msg, _ = fetch(c, message_id)
         own, refs = msgids(hdr(msg, "Message-ID")), msgids(hdr(msg, "References")) or msgids(hdr(msg, "In-Reply-To"))
-        rows = []
-        for f in pick(c):
-            select(c, f["raw"])
-            hit = set()
-            for ref in dict.fromkeys(refs[:1] + own):
-                for h in ("MESSAGE-ID", "REFERENCES", "IN-REPLY-TO"):
-                    hit |= uids(c, "HEADER", h, text=ref)
-            if hit:
-                rows += [(when(h), "%s|%d" % (f["name"], u)) for u, _, h in headers(c, hit, "DATE")]
-        rows.sort(reverse=True)
+        idx, _ = refresh(c)
+        rows = sorted(thread_of(idx, own + refs), reverse=True)
         total, ids = len(rows), [r[1] for r in rows[:limit]] or [message_id]
     got = fetch_many(c, ids)
     shown = sorted((show(c, i, max_chars, got) for i in ids if i in got), key=lambda r: r[0])
@@ -929,8 +956,12 @@ def handle(m):
 
 def main():
     if sys.argv[1:] == ["--index"]:
-        idx, left = refresh(conn(), budget=10 ** 9)
-        print("캐시 완료: 메일 %d통" % sum(len(v["m"]) for v in idx.values()))
+        for _ in range(100):  # saves after every two minutes, so a dropped connection loses little
+            idx, left = refresh(conn(), budget=120)
+            done = sum(len(v["m"]) for k, v in idx.items() if not k.startswith("_"))
+            print("캐시: %d통 저장, %d통 남음" % (done, left), flush=True)
+            if not left:
+                break
         return
     if sys.argv[1:] == ["--check"]:
         try:
