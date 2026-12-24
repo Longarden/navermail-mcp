@@ -1,6 +1,7 @@
 #!/usr/bin/python3
-"""Naver Mail MCP server. Standard library only. It cannot send mail or delete it for good."""
-import base64, email, email.policy, email.utils, html, imaplib, json, mimetypes, os, re, ssl, subprocess, sys, time
+"""Naver Mail MCP server. Standard library only. It sends only what was previewed first, and never deletes for good."""
+import base64, email, email.policy, email.utils, gzip, hashlib, html, imaplib, json, mimetypes, os, re, smtplib, ssl, subprocess
+import sys, time
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from html.parser import HTMLParser
@@ -11,6 +12,9 @@ READ_BYTES = 3_000_000    # enough for the text of a message, without pulling hu
 FULL_BYTES = 40_000_000   # when attachments themselves are wanted
 DRAFT_BYTES = 18_000_000  # base64 adds a third; keeps a draft under a 25 MB mail limit
 SCAN = 1000               # most messages per folder that awaiting_reply looks at
+CACHE = "MCP캐시"           # folder holding the body-search cache, one mail
+SNIPPET = 2000            # characters of each body kept in the cache
+BUDGET = 50               # seconds a search may spend adding mail to the cache
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 imaplib._MAXLINE = max(imaplib._MAXLINE, 10_000_000)
 
@@ -69,7 +73,7 @@ def ok(resp, what):
 # ---------- folders ----------
 KINDS = {"drafts": ("drafts", "임시보관함"), "sent": ("sent", "sent messages", "보낸메일함"),
          "trash": ("trash", "deleted messages", "휴지통"), "junk": ("junk", "spam", "스팸메일함"),
-         "inbox": ("inbox", "받은메일함")}
+         "inbox": ("inbox", "받은메일함"), "cache": (CACHE.lower(),)}
 
 
 def utf7_decode(s):
@@ -79,6 +83,24 @@ def utf7_decode(s):
         b = m.group(1).replace(",", "/")
         return base64.b64decode(b + "=" * (-len(b) % 4)).decode("utf-16-be")
     return re.sub(r"&([^-]*)-", sub, s)
+
+
+def utf7_encode(s):
+    out, buf = [], []
+
+    def flush():
+        if buf:
+            b = base64.b64encode("".join(buf).encode("utf-16-be")).decode().rstrip("=").replace("/", ",")
+            out.append("&" + b + "-")
+            buf.clear()
+    for ch in s:
+        if 0x20 <= ord(ch) <= 0x7e:
+            flush()
+            out.append("&-" if ch == "&" else ch)
+        else:
+            buf.append(ch)
+    flush()
+    return "".join(out)
 
 
 def quote(s):
@@ -111,7 +133,7 @@ def folders(c):
 def pick(c, folder=""):
     fs = folders(c)
     if not folder:
-        return [f for f in fs if f["kind"] not in ("trash", "junk", "drafts")]
+        return [f for f in fs if f["kind"] not in ("trash", "junk", "drafts", "cache")]
     want = folder.lower()
     hit = [f for f in fs if want == f["name"].lower()] or [f for f in fs if want == f["kind"]]
     if not hit:
@@ -129,7 +151,10 @@ def list_folders():
         n = re.search(rb"MESSAGES (\d+) UNSEEN (\d+)", ok(c.status(quote(f["raw"]), "(MESSAGES UNSEEN)"), "Status")[0])
         out.append({"name": f["name"], "kind": f["kind"], "messages": int(n.group(1)) if n else None,
                     "unread": int(n.group(2)) if n else None})
-    return {"address": address(), "folders": out}
+    q = re.search(rb"STORAGE (\d+) (\d+)", b" ".join(x for r in ok(c.getquotaroot("INBOX"), "Storage")
+                                                     for x in r if isinstance(x, bytes)))
+    return {"address": address(), "folders": out,
+            "storage_mb": {"used": int(q.group(1)) // 1024, "total": int(q.group(2)) // 1024} if q else None}
 
 
 # ---------- parsing ----------
@@ -174,7 +199,8 @@ def stamp(d):
 
 
 def addrs(*values):
-    return {a.lower() for _, a in email.utils.getaddresses(list(values)) if "@" in a}
+    # One header at a time: getaddresses rejects the whole list when one entry is empty.
+    return {a.lower() for v in values if v for _, a in email.utils.getaddresses([v]) if "@" in a}
 
 
 def msgids(s):
@@ -256,6 +282,99 @@ def files(msg):
     return out
 
 
+# ---------- body-search cache ----------
+# Naver's IMAP answers every body search with nothing, and fetching costs about 0.06 s
+# per message however small, while one large message takes well under a second. So the
+# text of every message is kept in a single mail in its own folder, and only new mail
+# is fetched.
+def cache_box(c):
+    hit = [f for f in folders(c) if f["kind"] == "cache"]
+    if hit:
+        return hit[0]
+    raw = utf7_encode(CACHE)
+    ok(c.create(quote(raw)), "Create cache folder")
+    return {"name": CACHE, "raw": raw, "kind": "cache"}
+
+
+def load_cache(c, box):
+    select(c, box["raw"])
+    ids = sorted(uids(c, "ALL"))
+    if not ids:
+        return {}, []
+    part = next((p for p in ok(c.uid("FETCH", str(ids[-1]), "(BODY.PEEK[])"), "Read cache") if isinstance(p, tuple)), None)
+    try:
+        data = next(d for n, _, d in files(parse(part[1])) if n == "index.json.gz")
+        return json.loads(gzip.decompress(data)), ids
+    except (StopIteration, TypeError, OSError, ValueError):
+        return {}, ids
+
+
+def save_cache(c, box, idx, old):
+    m = EmailMessage()
+    m["From"] = m["To"] = address()
+    m["Subject"], m["Date"] = "[navermail-mcp] 검색 캐시", email.utils.localtime()
+    m.set_content("navermail-mcp가 본문 검색에 쓰는 캐시입니다. 지워도 되며, 다음 검색 때 다시 만듭니다.\n")
+    m.add_attachment(gzip.compress(json.dumps(idx, ensure_ascii=False).encode()), maintype="application",
+                     subtype="gzip", filename="index.json.gz")
+    ok(c.append(quote(box["raw"]), "(\\Seen)", imaplib.Time2Internaldate(time.time()),
+                m.as_bytes(policy=email.policy.SMTP)), "Save cache")
+    if old:  # only the previous cache mails, by uid
+        select(c, box["raw"], readonly=False)
+        u = ",".join(map(str, old))
+        ok(c.uid("STORE", u, "+FLAGS", "(\\Deleted)"), "Clean cache")
+        ok(c.uid("EXPUNGE", u), "Clean cache")
+
+
+def entry(msg):
+    try:
+        names, text = [n for n, _, _ in files(msg)], body(msg)[:SNIPPET]
+    except Exception:  # a cut-off or broken message still keeps its headers
+        names, text = [], ""
+    return [int(when(msg).timestamp()), hdr(msg, "From"), hdr(msg, "To") + " " + hdr(msg, "Cc"), hdr(msg, "Subject"),
+            text, names]
+
+
+def refresh(c, budget=BUDGET):
+    """Bring the cache up to date, newest mail first; returns (index, messages not yet cached)."""
+    box, start = cache_box(c), time.time()
+    idx, old = load_cache(c, box)
+    changed, left = False, 0
+    for f in pick(c):
+        v = re.search(rb"UIDVALIDITY (\d+)", ok(c.status(quote(f["raw"]), "(UIDVALIDITY)"), "Status")[0])
+        v = v.group(1).decode() if v else "0"
+        ent = idx.get(f["name"])
+        if not ent or ent.get("v") != v:
+            ent = idx[f["name"]] = {"v": v, "m": {}}
+            changed = True
+        select(c, f["raw"])
+        now = uids(c, "ALL")
+        for k in [k for k in ent["m"] if int(k) not in now]:
+            del ent["m"][k]
+            changed = True
+        todo = sorted((u for u in now if str(u) not in ent["m"]), reverse=True)
+        for i in range(0, len(todo), 50):
+            if time.time() - start > budget:
+                left += len(todo) - i
+                break
+            for part in ok(c.uid("FETCH", ",".join(map(str, todo[i:i + 50])), "(UID BODY.PEEK[]<0.64000>)"), "Fetch"):
+                m = isinstance(part, tuple) and re.search(rb"UID (\d+)", part[0])
+                if m:
+                    ent["m"][m.group(1).decode()] = entry(parse(part[1]))
+                    changed = True
+    if changed:
+        save_cache(c, box, idx, old)
+    return idx, left
+
+
+def grep(idx, folder, words):
+    out = set()
+    for k, (_, frm, to, subject, text, names) in idx.get(folder, {}).get("m", {}).items():
+        hay = " ".join((frm, to, subject, text, " ".join(names))).lower()
+        if all(w in hay for w in words):
+            out.add(int(k))
+    return out
+
+
 # ---------- search ----------
 def uids(c, *terms, text=None):
     """One UID SEARCH; text goes last, as a UTF-8 literal when it is not ASCII."""
@@ -283,7 +402,7 @@ def day(d):
 def headers(c, ids, fields="FROM TO CC SUBJECT DATE", structure=False):
     """Yield (uid, metadata bytes, header message), many messages per round trip."""
     ids = sorted(ids)
-    want = "(UID FLAGS%s BODY.PEEK[HEADER.FIELDS (%s)])" % (" BODYSTRUCTURE" if structure else "", fields)
+    want = "(UID FLAGS RFC822.SIZE%s BODY.PEEK[HEADER.FIELDS (%s)])" % (" BODYSTRUCTURE" if structure else "", fields)
     for i in range(0, len(ids), 200):
         rows = []
         for part in ok(c.uid("FETCH", ",".join(map(str, ids[i:i + 200])), want), "Fetch"):
@@ -308,26 +427,35 @@ def has_file(meta):
     return bool(re.search(rb'"attachment"|"(?:file)?name\*?(?:0\*?)?"|"rfc822"', meta, re.I))
 
 
+def size(meta):
+    m = re.search(rb"RFC822\.SIZE (\d+)", meta)
+    return int(m.group(1)) if m else 0
+
+
 def row(folder, uid, meta, h):
     return {"id": "%s|%d" % (folder, uid), "date": stamp(when(h)), "from": hdr(h, "From"), "to": hdr(h, "To"),
-            "subject": hdr(h, "Subject"), "unread": b"\\Seen" not in meta, "has_attachment": has_file(meta)}
+            "subject": hdr(h, "Subject"), "unread": b"\\Seen" not in meta, "answered": b"\\Answered" in meta, "starred": b"\\Flagged" in meta,
+            "size_kb": size(meta) // 1024, "has_attachment": has_file(meta)}
 
 
-def search(person="", text="", subject="", since="", before="", unread=False, has_attachment=False,
-           folder="", limit=20, offset=0):
+def search(person="", text="", subject="", since="", before="", unread=False, starred=False,
+           larger_mb=0, has_attachment=False, folder="", limit=20, offset=0):
     c, limit, offset = conn(), max(1, min(int(limit), 50)), max(0, int(offset))
-    rows, total = [], 0
+    rows, total, idx, left = [], 0, None, 0
+    if text:
+        idx, left = refresh(c)
     for f in pick(c, folder):
         select(c, f["raw"])
         sets = []
         if person:
             sets.append(uids(c, "FROM", text=person) | uids(c, "TO", text=person) | uids(c, "CC", text=person))
         if text:
-            sets.append(uids(c, "TEXT", text=text))
+            sets.append(grep(idx, f["name"], text.lower().split()))
         if subject:
             sets.append(uids(c, "SUBJECT", text=subject))
         flags = (["SINCE", day(since)] if since else []) + (["BEFORE", day(before)] if before else [])
-        flags += ["UNSEEN"] if unread else []
+        flags += (["UNSEEN"] if unread else []) + (["FLAGGED"] if starred else [])
+        flags += ["LARGER", str(int(float(larger_mb) * 1024 * 1024))] if larger_mb else []
         if flags or not sets:
             sets.append(uids(c, *(flags or ["ALL"])))
         found = sorted(set.intersection(*sets))
@@ -338,7 +466,11 @@ def search(person="", text="", subject="", since="", before="", unread=False, ha
             rows += [(when(h), row(f["name"], u, meta, h))
                      for u, meta, h in headers(c, found[-(limit + offset):], structure=True)]
     rows.sort(key=lambda r: r[0], reverse=True)
-    return {"total": total, "messages": [r[1] for r in rows[offset:offset + limit]]}
+    out = {"total": total, "messages": [r[1] for r in rows[offset:offset + limit]]}
+    if left:
+        out["note"] = ("The text search covered all but %d older messages; the cache is still being built. "
+                       "Search again to continue." % left)
+    return out
 
 
 # ---------- read ----------
@@ -471,10 +603,10 @@ def attach(add, name, ctype, data, **kw):
     add(data, maintype=main, subtype=sub, filename=name, **kw)
 
 
-def save_draft(body, to="", subject="", cc="", bcc="", reply_to_id="", forward_id="", attachments=None, images=None):
+def compose(c, body, to="", subject="", cc="", bcc="", reply_to_id="", forward_id="", attachments=None, images=None,
+            keep=(), thread=None):
     if reply_to_id and forward_id:
         raise ValueError("Use reply_to_id or forward_id, not both.")
-    c = conn()
     m, extra, quoted = EmailMessage(), [], ""
     if reply_to_id or forward_id:
         old, cut = fetch(c, reply_to_id or forward_id, FULL_BYTES if forward_id else READ_BYTES)
@@ -493,7 +625,10 @@ def save_draft(body, to="", subject="", cc="", bcc="", reply_to_id="", forward_i
             if cut:
                 raise ValueError("The message is too large to forward from here.")
             extra = files(old)
-    pics, docs = [load(p) for p in images or []], [load(p) for p in attachments or []] + extra
+    pics, docs = [load(p) for p in images or []], [load(p) for p in attachments or []] + extra + list(keep)
+    for k, v in (thread or {}).items():
+        if v and not m[k]:
+            m[k] = v
     for name, ctype, _ in pics:
         if not ctype.startswith("image/"):
             raise ValueError("%s is not a picture; put it in attachments." % name)
@@ -525,11 +660,68 @@ def save_draft(body, to="", subject="", cc="", bcc="", reply_to_id="", forward_i
             attach(part.add_related, name, ctype, data, cid=cid, disposition="inline")
     for name, ctype, data in docs:
         attach(m.add_attachment, name, ctype, data)
-    box = pick(c, "drafts")[0]
+    return m
+
+
+def summary(m):
+    return {"to": hdr(m, "To"), "cc": hdr(m, "Cc"), "bcc": hdr(m, "Bcc"), "subject": hdr(m, "Subject"),
+            "files": [n for n, _, _ in files(m)]}
+
+
+def save_draft(**fields):
+    c = conn()
+    m, box = compose(c, **fields), pick(c, "drafts")[0]
     ok(c.append(quote(box["raw"]), "(\\Draft \\Seen)", imaplib.Time2Internaldate(time.time()),
                 m.as_bytes(policy=email.policy.SMTP)), "Save draft")
-    return {"saved_in": box["name"], "sent": False, "to": to, "subject": subject,
-            "attachments": [f[0] for f in docs], "images": [f[0] for f in pics]}
+    return dict(summary(m), saved_in=box["name"], sent=False)
+
+
+def send_mail(draft_id="", confirm="", **fields):
+    c = conn()
+    if draft_id:
+        if fields:
+            raise ValueError("With draft_id give no other fields; the draft is sent as it is.")
+        m, cut = fetch(c, draft_id, FULL_BYTES)
+        if cut or pick(c, split_id(draft_id)[0])[0]["kind"] != "drafts":
+            raise ValueError("draft_id must be a message in Drafts, under %d MB." % (FULL_BYTES // 1_000_000))
+        for k, v in (("Date", email.utils.localtime()), ("Message-ID", email.utils.make_msgid(domain="naver.com"))):
+            del m[k]
+            m[k] = v
+    else:
+        if not fields.get("body"):
+            raise ValueError("Give a body, or a draft_id.")
+        m = compose(c, **fields)
+    who = addrs(hdr(m, "To"), hdr(m, "Cc"), hdr(m, "Bcc"))
+    if not who:
+        raise ValueError("No recipient address.")
+    # The code ties the approval to this exact content: any change needs a new preview.
+    seen = [sorted(who), summary(m), globals()["body"](m), [hashlib.sha256(d).hexdigest() for _, _, d in files(m)]]
+    code = hashlib.sha256(json.dumps(seen, ensure_ascii=False).encode("utf-8", "replace")).hexdigest()[:8]
+    if confirm != code:
+        return dict(summary(m), sent=False, body=globals()["body"](m)[:6000], confirm=code,
+                    next="Show this to the user. Only after they say to send it, call again with the same arguments "
+                         "and this confirm code.")
+    addr = address()
+    with smtplib.SMTP_SSL("smtp.naver.com", 465, timeout=60, context=ssl.create_default_context()) as srv:
+        srv.login(addr, password(addr))
+        try:
+            refused = srv.send_message(m, from_addr=addr, to_addrs=sorted(who))
+        except (smtplib.SMTPServerDisconnected, OSError) as e:
+            if isinstance(e, smtplib.SMTPResponseException) or isinstance(e, smtplib.SMTPRecipientsRefused):
+                raise
+            raise RuntimeError("The connection broke while sending. It may have gone out: check the sent folder "
+                               "before trying again.")
+    out = dict(summary(m), sent=True)
+    if refused:
+        out["refused"] = sorted(refused)
+    if draft_id:
+        out["note"] = "The draft is still in Drafts."
+    if fields.get("reply_to_id"):
+        try:
+            flag(conn(), [fields["reply_to_id"]], "Answered", True)
+        except (RuntimeError, ValueError, imaplib.IMAP4.error, OSError):
+            out["note"] = "Sent, but the original could not be marked as answered."
+    return out
 
 
 # ---------- tidying ----------
@@ -541,25 +733,23 @@ def by_folder(c, ids):
     return [(pick(c, name)[0], sorted(u)) for name, u in groups.items()]
 
 
-def mark(ids, read=True):
-    c, n = conn(), 0
-    for f, u in by_folder(c, ids[:200]):
+def flag(c, ids, name, on):
+    for f, u in by_folder(c, ids):
         select(c, f["raw"], readonly=False)
-        ok(c.uid("STORE", ",".join(map(str, u)), "+FLAGS" if read else "-FLAGS", "(\\Seen)"), "Mark")
-        n += len(u)
-    return {"marked": n, "read": bool(read)}
+        ok(c.uid("STORE", ",".join(map(str, u)), "+FLAGS" if on else "-FLAGS", "(\\%s)" % name), "Mark")
 
 
-def move(ids, folder, confirmed=False):
-    c = conn()
-    dest, groups = pick(c, folder)[0], by_folder(c, ids[:200])
-    if not confirmed:
-        rows = []
-        for f, u in groups:
-            select(c, f["raw"])
-            rows += [row(f["name"], n, meta, h) for n, meta, h in headers(c, u)]
-        return {"moved": 0, "to": dest["name"], "would_move": [{k: r[k] for k in ("id", "date", "from", "subject")} for r in rows],
-                "next": "Show this list to the user. Call again with confirmed=true only after they agree."}
+def mark(ids, read=None, starred=None):
+    if read is None and starred is None:
+        raise ValueError("Give read or starred.")
+    c, ids = conn(), ids[:200]
+    for name, on in (("Seen", read), ("Flagged", starred)):
+        if on is not None:
+            flag(c, ids, name, on)
+    return {"marked": len(ids), "read": read, "starred": starred}
+
+
+def transfer(c, groups, dest):
     caps = " ".join(x.decode() for x in ok(c.capability(), "Capability")).upper().split()
     if "MOVE" not in caps and "UIDPLUS" not in caps:
         raise RuntimeError("Naver offers no safe way to move these; move them on the site.")
@@ -576,12 +766,68 @@ def move(ids, folder, confirmed=False):
             ok(c.uid("STORE", s, "+FLAGS", "(\\Deleted)"), "Move")
             ok(c.uid("EXPUNGE", s), "Move")  # these uids only, never the whole folder
         n += len(u)
-    return {"moved": n, "to": dest["name"]}
+    return n
+
+
+def move(ids, folder, confirmed=False):
+    c = conn()
+    dest, groups = pick(c, folder)[0], by_folder(c, ids[:200])
+    if not confirmed:
+        rows = []
+        for f, u in groups:
+            select(c, f["raw"])
+            rows += [row(f["name"], n, meta, h) for n, meta, h in headers(c, u)]
+        return {"moved": 0, "to": dest["name"], "would_move": [{k: r[k] for k in ("id", "date", "from", "subject")} for r in rows],
+                "next": "Show this list to the user. Call again with confirmed=true only after they agree."}
+    return {"moved": transfer(c, groups, dest), "to": dest["name"]}
+
+
+def only_in(c, ids, kind):
+    groups = by_folder(c, ids[:200])
+    if any(f["kind"] != kind for f, _ in groups):
+        raise ValueError("Every id must be in the %s folder." % kind)
+    return groups
+
+
+def delete_draft(ids, confirmed=False):
+    only_in(conn(), ids, "drafts")
+    return move(ids, "trash", confirmed)
+
+
+def restore(ids, folder="inbox"):
+    c = conn()
+    groups = only_in(c, ids, "trash")
+    dest = pick(c, folder)[0]
+    return {"restored": transfer(c, groups, dest), "to": dest["name"]}
+
+
+def update_draft(draft_id, **fields):
+    c = conn()
+    only_in(c, [draft_id], "drafts")
+    old, cut = fetch(c, draft_id, FULL_BYTES)
+    if cut:
+        raise ValueError("The draft is too large to edit here.")
+    base = {"to": hdr(old, "To"), "cc": hdr(old, "Cc"), "bcc": hdr(old, "Bcc"), "subject": hdr(old, "Subject"),
+            "body": globals()["body"](old)}
+    base.update({k: v for k, v in fields.items() if v is not None})
+    keep = [] if fields.get("drop_files") else files(old)
+    base.pop("drop_files", None)
+    m = compose(c, keep=keep, thread={"In-Reply-To": hdr(old, "In-Reply-To"), "References": hdr(old, "References")}, **base)
+    box = pick(c, "drafts")[0]
+    ok(c.append(quote(box["raw"]), "(\\Draft \\Seen)", imaplib.Time2Internaldate(time.time()),
+                m.as_bytes(policy=email.policy.SMTP)), "Save draft")
+    transfer(c, by_folder(c, [draft_id]), pick(c, "trash")[0])  # the old version goes to the trash
+    return dict(summary(m), saved_in=box["name"], sent=False, note="The old version is in the trash.")
 
 
 # ---------- MCP ----------
 S, I, B, L = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}, {"type": "array", "items": {"type": "string"}}
 SINCE = dict(S, description="YYYY-MM-DD, inclusive")
+MAIL = {"body": dict(S, description="Plain text. {{image1}} marks where the first of images goes"),
+        "to": dict(S, description="Default for a reply: the original sender"),
+        "subject": dict(S, description="Default for a reply or forward: from the original"), "cc": S, "bcc": S,
+        "reply_to_id": S, "forward_id": S, "attachments": dict(L, description="File paths"),
+        "images": dict(L, description="Picture paths to show inside the text")}
 
 
 def tool(fn, desc, props, required=(), ro=True):
@@ -595,8 +841,9 @@ TOOLS = {t[1]["name"]: t for t in (
     tool(search, "Search Naver Mail, newest first. By default covers every folder, sent mail included, except trash, "
          "spam and drafts. Filters combine with AND; with none, lists the latest mail.",
          {"person": dict(S, description="Name or address, as sender or recipient"),
-          "text": dict(S, description="Words anywhere in the message, body included"), "subject": S, "since": SINCE,
-          "before": dict(S, description="YYYY-MM-DD, exclusive"), "unread": B, "has_attachment": B,
+          "text": dict(S, description="Words anywhere in the message, body included; every word must appear"), "subject": S, "since": SINCE,
+          "before": dict(S, description="YYYY-MM-DD, exclusive"), "unread": B, "starred": B,
+          "larger_mb": {"type": "number"}, "has_attachment": B,
           "folder": dict(S, description="Folder name, or inbox/sent/drafts/trash/junk"),
           "limit": dict(I, description="Default 20, at most 50"), "offset": I}),
     tool(read, "Read up to 20 messages by the ids from search. Does not mark them as read.",
@@ -608,18 +855,26 @@ TOOLS = {t[1]["name"]: t for t in (
     tool(awaiting_reply, "List sent mail that nobody has answered.",
          {"days": dict(I, description="Sent at least this many days ago, default 3"),
           "within_days": dict(I, description="How far back to look, default 60"), "limit": I}),
-    tool(list_folders, "The account address and its folders, with message and unread counts.", {}),
+    tool(list_folders, "The account address, storage used, and folders with message and unread counts.", {}),
     tool(save_attachments, "Save a message's attachments as files, never overwriting. Returns the paths.",
          {"message_id": S, "names": dict(L, description="Default: all"),
           "directory": dict(S, description="Default ~/Downloads")}, ["message_id"], ro=False),
-    tool(save_draft, "Save a new mail, a reply or a forward in the Drafts folder, for the user to check and send. "
-         "Never sends. The original text is quoted, and a forward keeps the original attachments.",
-         {"body": dict(S, description="Plain text. {{image1}} marks where the first of images goes"),
-          "to": dict(S, description="Default for a reply: the original sender"),
-          "subject": dict(S, description="Default for a reply or forward: from the original"), "cc": S, "bcc": S,
-          "reply_to_id": S, "forward_id": S, "attachments": dict(L, description="File paths"),
-          "images": dict(L, description="Picture paths to show inside the text")}, ["body"], ro=False),
-    tool(mark, "Mark messages as read (or unread with read=false).", {"ids": L, "read": B}, ["ids"], ro=False),
+    tool(save_draft, "Save a new mail, a reply or a forward in the Drafts folder, without sending it. The original "
+         "text is quoted, and a forward keeps the original attachments.", MAIL, ["body"], ro=False),
+    tool(send_mail, "Send a new mail, a reply, a forward or an existing draft. Use only when the user asked to send. "
+         "The first call sends nothing: it returns a preview and a confirm code.",
+         dict(MAIL, draft_id=dict(S, description="Send this message from Drafts as it is; no other fields"),
+              confirm=dict(S, description="Code from the preview, only after the user approved that preview")), ro=False),
+    tool(update_draft, "Change a saved draft. Fields left out keep their old value, and its attachments stay unless "
+         "drop_files is true. The old version goes to the trash.",
+         dict(draft_id=S, drop_files=B, **{k: v for k, v in MAIL.items() if k not in ("reply_to_id", "forward_id")}),
+         ["draft_id"], ro=False),
+    tool(delete_draft, "Throw drafts away (into the trash). The first call only lists them.",
+         {"ids": L, "confirmed": dict(B, description="True only after the user agreed to the list")}, ["ids"], ro=False),
+    tool(restore, "Take messages back out of the trash, into the inbox or the folder given.",
+         {"ids": L, "folder": S}, ["ids"], ro=False),
+    tool(mark, "Mark messages read or unread, or add or remove a star.", {"ids": L, "read": B, "starred": B}, ["ids"],
+         ro=False),
     tool(move, "Move messages to a folder; folder 'trash' throws them away. The first call only lists what would move.",
          {"ids": L, "folder": S, "confirmed": dict(B, description="True only after the user agreed to the list")},
          ["ids", "folder"], ro=False),
@@ -649,6 +904,10 @@ def handle(m):
 
 
 def main():
+    if sys.argv[1:] == ["--index"]:
+        idx, left = refresh(conn(), budget=10 ** 9)
+        print("캐시 완료: 메일 %d통" % sum(len(v["m"]) for v in idx.values()))
+        return
     if sys.argv[1:] == ["--check"]:
         try:
             print("연결 성공: 메일함 %d개" % len(folders(conn())))
