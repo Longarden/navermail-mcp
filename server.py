@@ -110,6 +110,8 @@ def quote(s):
 
 
 def folders(c):
+    if getattr(c, "_mcp_folders", None) is not None:  # one LIST per login
+        return c._mcp_folders
     out = []
     for line in ok(c.list(), "Folder list"):
         if isinstance(line, tuple):
@@ -127,6 +129,7 @@ def folders(c):
         name = utf7_decode(raw)
         kind = next((k for k, names in KINDS.items() if "\\" + k in flags or name.lower() in names), "other")
         out.append({"name": name, "raw": raw, "kind": kind})
+    c._mcp_folders = out
     return out
 
 
@@ -136,6 +139,9 @@ def pick(c, folder=""):
         return [f for f in fs if f["kind"] not in ("trash", "junk", "drafts", "cache")]
     want = folder.lower()
     hit = [f for f in fs if want == f["name"].lower()] or [f for f in fs if want == f["kind"]]
+    if not hit and getattr(c, "_mcp_folders", None) is not None:  # folders may have changed since the last LIST
+        c._mcp_folders = None
+        return pick(c, folder)
     if not hit:
         raise ValueError("No folder %r. Available: %s" % (folder, ", ".join(f["name"] for f in fs)))
     return hit
@@ -288,11 +294,13 @@ def files(msg):
 # text of every message is kept in a single mail in its own folder, and only new mail
 # is fetched.
 def cache_box(c):
+    c._mcp_folders = None  # the user may have deleted the cache folder on the site
     hit = [f for f in folders(c) if f["kind"] == "cache"]
     if hit:
         return hit[0]
     raw = utf7_encode(CACHE)
     ok(c.create(quote(raw)), "Create cache folder")
+    c._mcp_folders = None
     return {"name": CACHE, "raw": raw, "kind": "cache"}
 
 
@@ -491,8 +499,22 @@ def fetch(c, mid, size=READ_BYTES):
     return parse(part[1]), len(part[1]) >= size
 
 
-def show(c, mid, max_chars):
-    msg, cut = fetch(c, mid)
+def fetch_many(c, ids, size=READ_BYTES):
+    """Fetch many messages with one command per folder instead of one per message."""
+    got = {}
+    for f, u in by_folder(c, ids):
+        select(c, f["raw"])
+        for part in ok(c.uid("FETCH", ",".join(map(str, u)), "(UID BODY.PEEK[]<0.%d>)" % size), "Fetch"):
+            m = isinstance(part, tuple) and re.search(rb"UID (\d+)", part[0])
+            if m:
+                got["%s|%s" % (f["name"], m.group(1).decode())] = (parse(part[1]), len(part[1]) >= size)
+    return got
+
+
+def show(c, mid, max_chars, got=None):
+    if got is not None and mid not in got:
+        raise ValueError("Message %s no longer exists." % mid)
+    msg, cut = got[mid] if got is not None else fetch(c, mid)
     t, notes = body(msg), []
     if len(t) > max_chars:
         notes.append("Body cut at %d of %d characters." % (max_chars, len(t)))
@@ -507,7 +529,8 @@ def show(c, mid, max_chars):
 
 def read(ids, max_chars=6000):
     c = conn()
-    return [show(c, mid, max_chars)[1] for mid in ids[:20]]
+    got = fetch_many(c, ids[:20])
+    return [show(c, mid, max_chars, got)[1] for mid in ids[:20]]
 
 
 def conversation(person="", message_id="", since="", limit=10, max_chars=3000):
@@ -531,7 +554,8 @@ def conversation(person="", message_id="", since="", limit=10, max_chars=3000):
                 rows += [(when(h), "%s|%d" % (f["name"], u)) for u, _, h in headers(c, hit, "DATE")]
         rows.sort(reverse=True)
         total, ids = len(rows), [r[1] for r in rows[:limit]] or [message_id]
-    shown = sorted((show(c, i, max_chars) for i in ids), key=lambda r: r[0])
+    got = fetch_many(c, ids)
+    shown = sorted((show(c, i, max_chars, got) for i in ids if i in got), key=lambda r: r[0])
     return {"total": total, "order": "oldest first", "messages": [r[1] for r in shown]}
 
 
