@@ -1,4 +1,4 @@
-# naver-mail-mcp
+# navermail-mcp
 
 Claude Code 같은 MCP 클라이언트에서 네이버 메일을 쓰게 해 주는 서버입니다. macOS용이고, 파이썬 표준 라이브러리만 씁니다. 네이버 공식 서비스가 아닙니다.
 
@@ -25,9 +25,9 @@ Claude Code 같은 MCP 클라이언트에서 네이버 메일을 쓰게 해 주�
 3. 터미널에서 실행합니다.
 
 ```bash
-git clone https://github.com/Longarden/naver-mail-mcp.git ~/.local/share/naver-mail-mcp
-~/.local/share/naver-mail-mcp/setup.sh
-claude mcp add --scope user naver-mail -- /usr/bin/python3 -I ~/.local/share/naver-mail-mcp/server.py
+git clone https://github.com/Longarden/navermail-mcp.git ~/.local/share/navermail-mcp
+~/.local/share/navermail-mcp/setup.sh
+claude mcp add --scope user naver-mail -- /usr/bin/python3 -I ~/.local/share/navermail-mcp/server.py
 ```
 
 비밀번호는 맥 키체인에만 저장되고, 서버는 `imap.naver.com`에만 접속합니다. 읽은 메일 내용은 사용하는 AI 서비스로 전달됩니다.
